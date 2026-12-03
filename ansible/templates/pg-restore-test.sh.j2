@@ -1,0 +1,73 @@
+#!/bin/bash
+# Managed by Ansible (playbooks/backup_setup.yml)
+#
+# Restores stanza "{{ pgbr_stanza }}" from the local pgBackRest repository into a throwaway
+# cluster, replays WAL up to a named restore point, promotes it, and prints one JSON line:
+#   {"target":..., "restore_s":..., "recovery_s":..., "verify_s":..., "total_s":..., "fingerprint":"..."}
+#
+# Usage (as postgres):  pg-restore-test <restore-point-name> [--keep]
+set -euo pipefail
+
+TARGET="${1:?usage: pg-restore-test <restore-point-name> [--keep]}"
+KEEP="${2:-}"
+PGBIN=/usr/lib/postgresql/{{ pg_version }}/bin
+DATA={{ restore_test_path }}
+PORT={{ restore_test_port }}
+LOG=/var/lib/postgresql/restore-test.log
+RECOVERY_TIMEOUT=600
+
+[ "$(id -un)" = postgres ] || { echo "run as postgres" >&2; exit 2; }
+
+elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
+stop_cluster() { "$PGBIN/pg_ctl" -D "$DATA" -m immediate stop >/dev/null 2>&1 || true; }
+
+# Clean slate: a previous test may have been interrupted
+stop_cluster
+rm -rf "$DATA"
+mkdir -m 0700 "$DATA"
+
+t0=$(date +%s.%N)
+pgbackrest --stanza={{ pgbr_stanza }} --pg1-path="$DATA" \
+  --type=name --target="$TARGET" --target-action=promote restore
+t1=$(date +%s.%N)
+
+# Ubuntu keeps postgresql.conf/pg_hba.conf in /etc, so the backup has none: provide minimal ones.
+cat > "$DATA/postgresql.conf" <<EOF
+port = $PORT
+listen_addresses = 'localhost'
+unix_socket_directories = '/var/run/postgresql'
+# Do NOT lower max_connections / max_worker_processes / max_wal_senders /
+# max_prepared_transactions / max_locks_per_transaction below the source:
+# recovery aborts with "insufficient parameter settings" (seen 2026-12-02).
+shared_buffers = 32MB
+# A test restore must never push WAL into the real repository.
+archive_mode = off
+EOF
+echo "local all all peer" > "$DATA/pg_hba.conf"
+: > "$DATA/pg_ident.conf"
+
+: > "$LOG"
+"$PGBIN/pg_ctl" -D "$DATA" -l "$LOG" -w -t "$RECOVERY_TIMEOUT" start >/dev/null
+
+waited=0
+until [ "$(psql -X -p "$PORT" -At -c 'SELECT pg_is_in_recovery()' 2>/dev/null)" = "f" ]; do
+  sleep 1
+  waited=$((waited + 1))
+  if [ "$waited" -ge "$RECOVERY_TIMEOUT" ]; then
+    echo "recovery did not finish in ${RECOVERY_TIMEOUT}s; see $LOG" >&2
+    exit 1
+  fi
+done
+t2=$(date +%s.%N)
+
+FP=$(psql -X -p "$PORT" -d {{ app_db }} -At -F '|' -c 'SELECT * FROM integrity_summary')
+t3=$(date +%s.%N)
+
+if [ "$KEEP" != "--keep" ]; then
+  stop_cluster
+  rm -rf "$DATA"
+fi
+
+printf '{"target":"%s","restore_s":%s,"recovery_s":%s,"verify_s":%s,"total_s":%s,"fingerprint":"%s"}\n' \
+  "$TARGET" "$(elapsed "$t0" "$t1")" "$(elapsed "$t1" "$t2")" "$(elapsed "$t2" "$t3")" \
+  "$(elapsed "$t0" "$t3")" "$FP"

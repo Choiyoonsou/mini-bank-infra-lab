@@ -1,0 +1,23 @@
+# Shared settings for backup_setup.yml and restore_verify.yml
+
+pg_version: 16
+pg_data: "/var/lib/postgresql/{{ pg_version }}/main"
+pg_conf_dir: "/etc/postgresql/{{ pg_version }}/main"
+app_db: bank
+
+# pgBackRest
+pgbr_stanza: legacy
+pgbr_repo_path: /srv/pgbackrest          # on the repository host (group "web" = legacy-web in this lab)
+pgbr_retention_full: 2
+pgbr_compress_type: zst
+
+# RPO knob: a WAL segment is archived at least this often even when traffic is low.
+# Worst-case data loss if the DB host disappears = archive_timeout (+ transfer time).
+pg_archive_timeout: 60
+
+# node_exporter textfile collector (Ubuntu package default)
+node_exporter_textfile_dir: /var/lib/prometheus/node-exporter
+
+# Throwaway cluster used by the restore test on the repository host
+restore_test_path: /var/lib/postgresql/restore-test
+restore_test_port: 5433

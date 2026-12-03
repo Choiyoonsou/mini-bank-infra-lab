@@ -1,0 +1,238 @@
+---
+# Daily health check.
+# Collects state from every host, grades it OK / WARN / CRIT against group_vars thresholds,
+# and writes reports/health-<timestamp>.md and .json on the control node.
+#
+#   ansible-playbook playbooks/health_check.yml
+#   ansible-playbook playbooks/health_check.yml --limit legacy
+#   ansible-playbook playbooks/health_check.yml -K        # before bootstrap.yml (sudo password)
+#
+# Read-only: nothing on the managed hosts is changed.
+
+- name: Health check
+  hosts: all
+  become: true
+  gather_facts: true
+  gather_subset: ["!all", "hardware"]
+  vars:
+    hc_report_dir: "{{ playbook_dir }}/../reports"
+
+  tasks:
+    # ---- Collect ---------------------------------------------------------------
+    - name: Read load average
+      ansible.builtin.slurp:
+        src: /proc/loadavg
+      register: hc_loadavg
+
+    - name: List failed systemd units
+      ansible.builtin.command: systemctl list-units --state=failed --no-legend --plain
+      register: hc_failed_units
+      changed_when: false
+      failed_when: false
+
+    - name: Collect service states
+      ansible.builtin.service_facts:
+
+    - name: Count pending package updates (apt simulation, based on the last apt update)
+      ansible.builtin.shell: |
+        set -o pipefail
+        upg=$(apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | grep '^Inst' || true)
+        total=$(printf '%s' "$upg" | grep -c . || true)
+        sec=$(printf '%s' "$upg" | grep -ci security || true)
+        echo "$total $sec"
+      args:
+        executable: /bin/bash
+      register: hc_updates
+      changed_when: false
+      failed_when: false
+      when: ansible_facts.os_family == 'Debian'
+
+    - name: Check whether a reboot is pending
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: hc_reboot
+
+    - name: Read effective sshd settings
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: hc_sshd
+      changed_when: false
+      failed_when: false
+
+    - name: Probe network dependencies (e.g. DB -> backup repository)
+      ansible.builtin.command: timeout 3 bash -c '</dev/tcp/{{ item.host }}/{{ item.port }}'
+      loop: "{{ hc_tcp_checks }}"
+      loop_control:
+        label: "{{ item.name }} {{ item.host }}:{{ item.port }}"
+      register: hc_tcp
+      changed_when: false
+      failed_when: false
+
+    - name: Check time synchronisation
+      ansible.builtin.command: timedatectl show -p NTPSynchronized --value
+      register: hc_ntp
+      changed_when: false
+      failed_when: false
+
+    # ---- Grade -----------------------------------------------------------------
+    - name: Grade results
+      ansible.builtin.set_fact:
+        hc_result: >-
+          {%- set f = [] -%}
+
+          {%- set load1 = (hc_loadavg.content | b64decode).split()[0] | float -%}
+          {%- set vcpus = [ansible_facts.processor_vcpus | default(1) | int, 1] | max -%}
+          {%- set load_per_cpu = (load1 / vcpus) | round(2) -%}
+          {%- if load_per_cpu >= hc_load_per_cpu_crit -%}
+            {%- set _ = f.append({'level': 'CRIT', 'check': 'load', 'detail': 'load/cpu ' ~ load_per_cpu}) -%}
+          {%- elif load_per_cpu >= hc_load_per_cpu_warn -%}
+            {%- set _ = f.append({'level': 'WARN', 'check': 'load', 'detail': 'load/cpu ' ~ load_per_cpu}) -%}
+          {%- endif -%}
+
+          {%- set mem_total = [ansible_facts.memtotal_mb | default(1) | int, 1] | max -%}
+          {%- set mem_avail = ansible_facts.memory_mb.nocache.free | default(0) | int -%}
+          {%- set mem_avail_pct = (100 * mem_avail / mem_total) | round(1) -%}
+          {%- if mem_avail_pct <= hc_mem_avail_crit_pct -%}
+            {%- set _ = f.append({'level': 'CRIT', 'check': 'memory', 'detail': mem_avail_pct ~ '% available'}) -%}
+          {%- elif mem_avail_pct <= hc_mem_avail_warn_pct -%}
+            {%- set _ = f.append({'level': 'WARN', 'check': 'memory', 'detail': mem_avail_pct ~ '% available'}) -%}
+          {%- endif -%}
+
+          {%- set disks = [] -%}
+          {%- for m in ansible_facts.mounts | default([])
+                if (m.size_total | int) > 0 and m.fstype not in hc_ignore_fstypes
+                   and 'ro' not in (m.options | default('')).split(',') -%}
+            {%- set pct = (100 * (1 - (m.size_available | float) / (m.size_total | float))) | round(1) -%}
+            {%- set _ = disks.append({'mount': m.mount, 'used_pct': pct,
+                                      'avail_gb': ((m.size_available | float) / 1073741824) | round(1)}) -%}
+            {%- if pct >= hc_disk_crit_pct -%}
+              {%- set _ = f.append({'level': 'CRIT', 'check': 'disk', 'detail': m.mount ~ ' ' ~ pct ~ '% used'}) -%}
+            {%- elif pct >= hc_disk_warn_pct -%}
+              {%- set _ = f.append({'level': 'WARN', 'check': 'disk', 'detail': m.mount ~ ' ' ~ pct ~ '% used'}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+
+          {%- set svc = ansible_facts.services | default({}) -%}
+          {%- for s in hc_base_services + hc_role_services -%}
+            {%- set state = svc[s].state if s in svc else 'missing' -%}
+            {%- if state != 'running' -%}
+              {%- set _ = f.append({'level': 'CRIT', 'check': 'service', 'detail': s ~ ' is ' ~ state}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+
+          {%- if hc_failed_units.rc | default(1) != 0 -%}
+            {%- set _ = f.append({'level': 'WARN', 'check': 'systemd', 'detail': 'systemctl not available'}) -%}
+          {%- else -%}
+            {%- for line in hc_failed_units.stdout_lines -%}
+              {%- set _ = f.append({'level': 'WARN', 'check': 'systemd', 'detail': line.split()[0] ~ ' failed'}) -%}
+            {%- endfor -%}
+          {%- endif -%}
+
+          {%- set upd = ((hc_updates.stdout | default('')) ~ ' 0 0').split() -%}
+          {%- set updates_total = upd[0] | int -%}
+          {%- set updates_security = upd[1] | int -%}
+          {%- if updates_security >= hc_pending_security_updates_warn -%}
+            {%- set _ = f.append({'level': 'WARN', 'check': 'patch', 'detail': updates_security ~ ' security update(s) pending'}) -%}
+          {%- endif -%}
+
+          {%- set reboot_required = hc_reboot.stat.exists | default(false) -%}
+          {%- if reboot_required -%}
+            {%- set _ = f.append({'level': 'WARN', 'check': 'patch', 'detail': 'reboot required'}) -%}
+          {%- endif -%}
+
+          {%- set sshd = {} -%}
+          {%- for line in hc_sshd.stdout_lines | default([]) -%}
+            {%- set kv = line.split(' ', 1) -%}
+            {%- if kv | length == 2 and kv[0] in hc_sshd_expected -%}
+              {%- set _ = sshd.update({kv[0]: kv[1]}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- for k, v in hc_sshd_expected.items() -%}
+            {%- if sshd.get(k) != v -%}
+              {%- set _ = f.append({'level': 'WARN', 'check': 'security',
+                                    'detail': 'sshd ' ~ k ~ '=' ~ sshd.get(k, 'unknown') ~ ' (expected ' ~ v ~ ')'}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+
+          {%- for r in hc_tcp.results | default([]) -%}
+            {%- if r.rc | default(1) != 0 -%}
+              {%- set _ = f.append({'level': 'CRIT', 'check': 'network',
+                                    'detail': r.item.name ~ ' ' ~ r.item.host ~ ':' ~ r.item.port ~ ' unreachable'}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+
+          {%- if (hc_ntp.stdout | default('') | trim) != 'yes' -%}
+            {%- set _ = f.append({'level': 'WARN', 'check': 'time', 'detail': 'NTP not synchronised'}) -%}
+          {%- endif -%}
+
+          {%- set levels = f | map(attribute='level') | list -%}
+          {%- set status = 'CRIT' if 'CRIT' in levels else ('WARN' if 'WARN' in levels else 'OK') -%}
+          {{ {
+               'host': inventory_hostname,
+               'address': ansible_host | default(inventory_hostname),
+               'status': status,
+               'os': (ansible_facts.distribution | default('?')) ~ ' ' ~ (ansible_facts.distribution_version | default('')),
+               'uptime_days': ((ansible_facts.uptime_seconds | default(0) | int) / 86400) | round(1),
+               'load1': load1,
+               'load_per_cpu': load_per_cpu,
+               'mem_avail_pct': mem_avail_pct,
+               'disks': disks,
+               'updates_total': updates_total,
+               'updates_security': updates_security,
+               'reboot_required': reboot_required,
+               'findings': f
+          } }}
+
+    # ---- Report (runs once, on the control node) ------------------------------
+    - name: Write report on the control node
+      run_once: true
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Assemble per-host results (no result = unreachable or a task failed)
+          ansible.builtin.set_fact:
+            hc_report_ts: "{{ now(fmt='%Y%m%d-%H%M%S') }}"
+            hc_all: >-
+              {%- set out = [] -%}
+              {%- for h in ansible_play_hosts_all | sort -%}
+                {%- if hostvars[h].hc_result is defined -%}
+                  {%- set _ = out.append(hostvars[h].hc_result) -%}
+                {%- else -%}
+                  {%- set _ = out.append({'host': h, 'address': hostvars[h].ansible_host | default(h),
+                                          'status': 'UNREACHABLE',
+                                          'findings': [{'level': 'CRIT', 'check': 'connect',
+                                                        'detail': 'no result (unreachable or a task failed)'}]}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ out }}
+
+        - name: Ensure report directory exists
+          ansible.builtin.file:
+            path: "{{ hc_report_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Write Markdown report
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../templates/health_report.md.j2"
+            dest: "{{ hc_report_dir }}/health-{{ hc_report_ts }}.md"
+            mode: "0644"
+
+        - name: Write JSON report
+          ansible.builtin.copy:
+            content: "{{ hc_all | to_nice_json }}\n"
+            dest: "{{ hc_report_dir }}/health-{{ hc_report_ts }}.json"
+            mode: "0644"
+
+        - name: Summary
+          ansible.builtin.debug:
+            msg: >-
+              {{ hc_all | map(attribute='host') | zip(hc_all | map(attribute='status'))
+                 | map('join', ': ') | list }}
+              -> reports/health-{{ hc_report_ts }}.md
+
+        - name: Fail when any host is CRIT or unreachable
+          ansible.builtin.fail:
+            msg: "Health check found CRIT/UNREACHABLE hosts. See reports/health-{{ hc_report_ts }}.md"
+          when:
+            - hc_fail_on_crit | bool
+            - hc_all | selectattr('status', 'in', ['CRIT', 'UNREACHABLE']) | list | length > 0

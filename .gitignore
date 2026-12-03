@@ -1,0 +1,14 @@
+# Generated health reports (keep a few curated samples in docs/ instead)
+reports/
+
+__pycache__/
+*.retry
+
+# Never commit disks, images or secrets
+*.iso
+*.vhdx
+*.qcow2
+*.vmdk
+*.pem
+id_*
+.vault_pass*

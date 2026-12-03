@@ -1,0 +1,47 @@
+---
+# One-time bootstrap, run right after OS install and ssh-copy-id:
+#
+#   ansible-playbook playbooks/bootstrap.yml -K      # -K: asks for the ops user's sudo password
+#
+# 1. ops user gets passwordless sudo (legacy hosts only; pve is managed as root)
+# 2. SSH: key-only login, root login per hc_sshd_expected
+# Safe to re-run. The connection running this play already proves key login works,
+# so disabling password login cannot lock you out.
+
+- name: Bootstrap managed hosts
+  hosts: all
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Allow ops to sudo without a password
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/90-ops
+        content: "ops ALL=(ALL) NOPASSWD:ALL\n"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+      when: "'legacy' in group_names"
+
+    # sshd uses the FIRST value it sees; drop-ins load alphabetically, so 00- wins
+    # over e.g. 50-cloud-init.conf which may enable password login.
+    - name: Harden sshd
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-hardening.conf
+        content: |
+          # Managed by Ansible (playbooks/bootstrap.yml)
+          PermitRootLogin {{ hc_sshd_expected.permitrootlogin }}
+          PasswordAuthentication {{ hc_sshd_expected.passwordauthentication }}
+          KbdInteractiveAuthentication no
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/sshd -t -f %s
+      notify: Restart sshd
+
+  handlers:
+    - name: Restart sshd
+      ansible.builtin.service:
+        name: ssh
+        state: restarted

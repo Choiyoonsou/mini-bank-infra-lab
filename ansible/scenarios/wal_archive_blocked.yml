@@ -1,0 +1,41 @@
+---
+# Incident drill: a firewall change on the backup repository host blocks SSH from the DB host.
+# The service keeps working, but WAL archiving (and therefore point-in-time recovery) silently stops.
+#
+#   ansible-playbook scenarios/wal_archive_blocked.yml -e drill=inject
+#   ansible-playbook scenarios/wal_archive_blocked.yml -e drill=recover
+#
+# DROP (not REJECT) on purpose: real firewalls usually drop, so clients hang until a timeout
+# instead of failing fast. That changes how quickly the failure becomes visible.
+
+- name: "Drill: block DB -> backup repository SSH ({{ drill }})"
+  hosts: web
+  become: true
+  gather_facts: false
+  vars:
+    drill: inject
+    db_ip: "{{ hostvars[groups['db'][0]].ansible_host }}"
+    rule: "INPUT -s {{ db_ip }}/32 -p tcp --dport 22 -m comment --comment drill-wal-archive-blocked -j DROP"
+  tasks:
+    - name: Is the drill rule present?
+      ansible.builtin.command: iptables -C {{ rule }}
+      register: rule_check
+      changed_when: false
+      failed_when: rule_check.rc not in [0, 1]
+
+    - name: Inject the faulty firewall rule
+      ansible.builtin.command: iptables -I {{ rule }}
+      when: drill == 'inject' and rule_check.rc == 1
+
+    - name: Remove the faulty firewall rule
+      ansible.builtin.command: iptables -D {{ rule }}
+      when: drill == 'recover' and rule_check.rc == 0
+
+    - name: Current INPUT chain
+      ansible.builtin.command: iptables -S INPUT
+      register: chain
+      changed_when: false
+
+    - name: Show
+      ansible.builtin.debug:
+        var: chain.stdout_lines

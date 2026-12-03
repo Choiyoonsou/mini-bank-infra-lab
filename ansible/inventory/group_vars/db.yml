@@ -1,0 +1,10 @@
+# Ubuntu's "postgresql.service" is a oneshot wrapper that always looks "exited".
+# The real server is the cluster unit. Ubuntu 24.04 ships PostgreSQL 16.
+# Network paths this host depends on (postmortem 2026-12-03: a firewall change silently
+# blocked WAL archiving to the backup repository). Checked from the host itself.
+hc_tcp_checks:
+  - { name: backup-repo-ssh, host: 10.10.0.11, port: 22 }
+
+hc_role_services:
+  - postgresql@16-main.service
+  - prometheus-postgres-exporter.service

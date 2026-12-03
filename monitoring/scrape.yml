@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - targets: ["10.10.0.11:9100"]
+        labels: { host: legacy-web }
+      - targets: ["10.10.0.12:9100"]
+        labels: { host: legacy-db }
+
+  - job_name: nginx
+    static_configs:
+      - targets: ["10.10.0.11:9113"]
+        labels: { host: legacy-web }
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["10.10.0.12:9187"]
+        labels: { host: legacy-db }

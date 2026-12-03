@@ -1,0 +1,108 @@
+# Alert rules evaluated by vmalert (Prometheus rule format).
+# Firing alerts are written back to VictoriaMetrics as the ALERTS series and shown on the dashboard.
+# Each rule says what breaks for the business, not just which number is high.
+groups:
+  # Dead man's switch for the alerting pipeline itself (added after the 2026-12-03 drill).
+  # It always fires, so vmalert writes ALERTS{alertname="Watchdog"} on every evaluation with the
+  # evaluation timestamp. If that timestamp falls behind wall-clock time, alerting is blind:
+  # in the drill, vmalert resumed after a laptop sleep evaluating 15.5 h in the past and none
+  # of the rules below could fire. The dashboard shows the lag (time() - timestamp(...)).
+  - name: meta
+    interval: 30s
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels: { severity: none }
+        annotations:
+          summary: "Always firing. If this stops updating, alerting is broken."
+
+  - name: data-protection
+    interval: 30s
+    rules:
+      - alert: BackupTooOld
+        expr: time() - pgbackrest_backup_last_completion_timestamp_seconds{type="any"} > 26 * 3600
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "No successful backup for {{ $value | humanizeDuration }}"
+          impact: "Restore would need an older base backup and a longer WAL replay (higher RTO)."
+
+      # "The most recent archive attempt failed." Tracks the real state: fires on the first
+      # failure and clears on the first success. The first version (increase(...[10m]) > 0)
+      # kept firing ~11 min after recovery in the 2026-12-03 drill.
+      - alert: WalArchiveFailing
+        expr: pg_archiver_last_failed_timestamp_seconds > pg_archiver_last_archived_timestamp_seconds
+        labels: { severity: critical }
+        annotations:
+          summary: "Latest WAL archive attempt failed (at {{ $value | humanizeTimestamp }})"
+          impact: "RPO is no longer bounded by archive_timeout; pg_wal grows on the DB host."
+
+      - alert: RestoreVerifyFailed
+        expr: restore_verify_success == 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Last point-in-time restore test did not reproduce the data"
+          impact: "Backups exist but are not proven restorable."
+
+      # Added after the 2026-12-03 drill: the repository being unreachable is the earliest signal,
+      # available within ~1-2 min, before any archive attempt has even timed out.
+      - alert: BackupRepoUnreachable
+        expr: pgbackrest_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "DB host cannot reach the pgBackRest repository"
+          impact: "New WAL and backups are not being stored off-host; RPO grows every minute."
+
+      # Normal pg_wal here is ~130-200 MB. Archiving stalls make it grow ~12 MB/min (drill 2026-12-03).
+      - alert: PgWalGrowing
+        expr: pg_wal_size_bytes > 400 * 1024 * 1024
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "pg_wal is {{ $value | humanize1024 }}B"
+          impact: "WAL is piling up on the DB disk (archiving stalled or replication slot stuck). Disk full stops all writes."
+
+      - alert: BackupMetricsStale
+        # was > 900 for 5m with a 5-min timer: ~20 min blind in the 2026-12-03 drill
+        expr: time() - pgbackrest_metrics_collected_timestamp_seconds > 300
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Backup metrics not refreshed for {{ $value | humanizeDuration }}"
+          impact: "The backup panels may be showing stale data (the alert above could be blind)."
+
+  - name: service
+    interval: 30s
+    rules:
+      - alert: ExporterDown
+        expr: up == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} on {{ $labels.host }} is not answering"
+          impact: "No visibility into this component."
+
+      - alert: TransfersFailing
+        expr: sum(rate(bank_loadgen_transfers_total{result="error"}[2m])) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Transfers are failing ({{ $value | printf \"%.2f\" }}/s)"
+          impact: "Customers cannot move money."
+
+      - alert: DiskAlmostFull
+        expr: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 85
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "/ on {{ $labels.host }} is {{ $value | printf \"%.0f\" }}% full"
+          impact: "PostgreSQL stops accepting writes when pg_wal cannot grow."
+
+      - alert: MemoryLow
+        expr: 100 * node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 10
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.host }} has {{ $value | printf \"%.0f\" }}% memory available"
+          impact: "OOM killer may stop PostgreSQL or nginx (seen during the Ubuntu install)."

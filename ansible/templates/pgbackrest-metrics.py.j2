@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# Managed by Ansible (playbooks/monitoring_agents.yml)
+#
+# Exports PostgreSQL WAL archiver state and pgBackRest backup state as Prometheus metrics
+# through node_exporter's textfile collector. Runs as root from a systemd timer (every minute).
+#
+# Design rule (postmortem 2026-12-03, WAL archive blocked by firewall):
+#   the archiver metrics come from the LOCAL database and are always written, even when the
+#   backup repository is unreachable. Repository problems become metrics (pgbackrest_up=0),
+#   never a crash of this script. The first version queried the repository first, hung on the
+#   same broken path it was supposed to watch, and the dashboard showed stale "healthy" data.
+import json
+import os
+import subprocess
+import tempfile
+import time
+
+STANZA = "{{ pgbr_stanza }}"
+OUT = "{{ node_exporter_textfile_dir }}/pgbackrest.prom"
+REPO_TIMEOUT = {{ pgbr_metrics_repo_timeout | default(30) }}
+# Everything below is plain Python: keep Jinja away from f-string braces.
+{% raw %}
+metrics = {}  # name -> (help, [(labels, value)])
+
+
+def add(name, help_text, value, **labels):
+    metrics.setdefault(name, (help_text, []))[1].append((labels, value))
+
+
+def as_postgres(*cmd, timeout):
+    return subprocess.run(["runuser", "-u", "postgres", "--", *cmd],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def collect_archiver():
+    """Local only: never depends on the repository."""
+    try:
+        r = as_postgres("psql", "-X", "-At", "-F", "|", "-c",
+                        "SELECT archived_count, failed_count, "
+                        "coalesce(extract(epoch FROM last_archived_time), 0), "
+                        "coalesce(extract(epoch FROM last_failed_time), 0) FROM pg_stat_archiver",
+                        timeout=10)
+    except subprocess.TimeoutExpired:
+        add("pg_archiver_up", "1 if pg_stat_archiver could be read", 0)
+        return
+    ok = r.returncode == 0 and r.stdout.strip()
+    add("pg_archiver_up", "1 if pg_stat_archiver could be read", int(bool(ok)))
+    if ok:
+        archived, failed, last_ok, last_fail = r.stdout.strip().split("|")
+        add("pg_archiver_archived_total", "WAL segments archived since stats reset", int(archived))
+        add("pg_archiver_failed_total", "Failed WAL archive attempts since stats reset", int(failed))
+        add("pg_archiver_last_archived_timestamp_seconds", "Time of last successful WAL archive", float(last_ok))
+        add("pg_archiver_last_failed_timestamp_seconds", "Time of last failed WAL archive (0 = never)", float(last_fail))
+    # WAL that cannot be archived is kept on the DB disk: 129 MB -> 545 MB in 30 min in the drill.
+    try:
+        w = as_postgres("psql", "-X", "-At", "-c",
+                        "SELECT coalesce(sum(size), 0), count(*) FROM pg_ls_waldir()", timeout=10)
+        if w.returncode == 0 and w.stdout.strip():
+            size, files = w.stdout.strip().split("|")
+            add("pg_wal_size_bytes", "Size of pg_wal on the DB host", int(size))
+            add("pg_wal_files", "Number of WAL segment files in pg_wal", int(files))
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def collect_repository():
+    """Talks to the repository: may fail or hang, and that is itself a signal."""
+    t0 = time.monotonic()
+    try:
+        info = as_postgres("pgbackrest", f"--stanza={STANZA}", "--output=json", "info",
+                           timeout=REPO_TIMEOUT)
+        up = info.returncode == 0
+    except subprocess.TimeoutExpired:
+        info, up = None, False
+    add("pgbackrest_up", "1 if 'pgbackrest info' reached the repository", int(up))
+    add("pgbackrest_info_duration_seconds", "How long 'pgbackrest info' took (timeout = unreachable)",
+        round(time.monotonic() - t0, 2))
+    if not up:
+        return
+    stanza = json.loads(info.stdout)[0]
+    add("pgbackrest_stanza_status_code", "pgBackRest stanza status code (0 = ok)", stanza["status"]["code"])
+    backups = stanza.get("backup", [])
+    for btype in ("full", "diff", "incr"):
+        of_type = [b for b in backups if b["type"] == btype]
+        add("pgbackrest_backup_count", "Backups currently retained in the repository", len(of_type), type=btype)
+        if of_type:
+            add("pgbackrest_backup_last_completion_timestamp_seconds",
+                "Completion time of the newest backup of this type",
+                max(b["timestamp"]["stop"] for b in of_type), type=btype)
+    if backups:
+        last = max(backups, key=lambda b: b["timestamp"]["stop"])
+        add("pgbackrest_backup_last_completion_timestamp_seconds",
+            "Completion time of the newest backup of this type", last["timestamp"]["stop"], type="any")
+        add("pgbackrest_backup_last_duration_seconds", "Duration of the newest backup",
+            last["timestamp"]["stop"] - last["timestamp"]["start"], type=last["type"])
+        add("pgbackrest_backup_last_size_bytes", "Database size covered by the newest backup", last["info"]["size"])
+        add("pgbackrest_backup_last_repo_size_bytes", "Repository bytes written by the newest backup",
+            last["info"]["repository"]["delta"])
+
+
+def write():
+    add("pgbackrest_metrics_collected_timestamp_seconds", "When this file was written", int(time.time()))
+    lines = []
+    for name, (help_text, samples) in metrics.items():
+        lines += [f"# HELP {name} {help_text}", f"# TYPE {name} gauge"]
+        for labels, value in samples:
+            lbl = ",".join(f'{k}="{v}"' for k, v in labels.items())
+            lines.append(f"{name}{{{lbl}}} {value}" if lbl else f"{name} {value}")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OUT), prefix=".pgbackrest.")
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)  # atomic: node_exporter never reads a half-written file
+
+
+collect_archiver()       # local first, always
+try:
+    collect_repository()
+except Exception as e:   # unexpected output etc.: record, do not lose the archiver metrics
+    add("pgbackrest_up", "1 if 'pgbackrest info' reached the repository", 0)
+finally:
+    write()
+{% endraw %}

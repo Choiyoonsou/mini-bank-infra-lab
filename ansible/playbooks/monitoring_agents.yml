@@ -1,0 +1,206 @@
+---
+# Metric exporters on the lab VMs (scraped by VictoriaMetrics in monitoring/)
+#
+#   all hosts : node_exporter          :9100  (+ textfile collector for custom metrics)
+#   web       : nginx exporter         :9113  (reads /nginx_status)
+#   db        : postgres_exporter      :9187  (role "prometheus" in pg_monitor, peer auth)
+#               pgbackrest-metrics     every 5 min -> backup/archiver metrics via textfile
+#               pgbackrest backups     daily incr, weekly full (systemd timers, Persistent=true)
+#
+#   ansible-playbook playbooks/monitoring_agents.yml
+
+- name: Monitoring - node_exporter everywhere
+  hosts: legacy
+  become: true
+  vars_files: [../vars/backup.yml]
+  tasks:
+    - name: Install node_exporter
+      ansible.builtin.apt:
+        name: prometheus-node-exporter
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    # group-writable: services in the prometheus group (bank-loadgen) publish metrics here
+    - name: Textfile collector directory
+      ansible.builtin.file:
+        path: "{{ node_exporter_textfile_dir }}"
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0775"
+
+    - name: node_exporter running
+      ansible.builtin.service:
+        name: prometheus-node-exporter
+        state: started
+        enabled: true
+
+
+- name: Monitoring - nginx exporter
+  hosts: web
+  become: true
+  tasks:
+    - name: Install nginx exporter
+      ansible.builtin.apt:
+        name: prometheus-nginx-exporter
+        state: present
+
+    - name: Point it at the stub_status endpoint
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus-nginx-exporter
+        mode: "0644"
+        content: |
+          # Managed by Ansible (playbooks/monitoring_agents.yml)
+          ARGS="--nginx.scrape-uri=http://127.0.0.1/nginx_status"
+      notify: Restart nginx exporter
+
+    - name: nginx exporter running
+      ansible.builtin.service:
+        name: prometheus-nginx-exporter
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Restart nginx exporter
+      ansible.builtin.service:
+        name: prometheus-nginx-exporter
+        state: restarted
+
+
+- name: Monitoring - PostgreSQL exporter, backup metrics, backup schedule
+  hosts: db
+  become: true
+  vars_files: [../vars/backup.yml]
+  tasks:
+    - name: Install postgres_exporter
+      ansible.builtin.apt:
+        name: prometheus-postgres-exporter
+        state: present
+
+    - name: Monitoring role (read-only stats via pg_monitor)
+      become_user: postgres
+      ansible.builtin.command:
+        cmd: psql -X -v ON_ERROR_STOP=1 -d postgres
+        stdin: |
+          SELECT 'CREATE ROLE prometheus LOGIN'
+            WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'prometheus')\gexec
+          GRANT pg_monitor TO prometheus;
+      register: mon_role
+      changed_when: "'CREATE ROLE' in mon_role.stdout"
+
+    - name: Exporter connects over the local socket as OS user prometheus (peer auth)
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus-postgres-exporter
+        mode: "0640"
+        owner: root
+        group: prometheus
+        content: |
+          # Managed by Ansible (playbooks/monitoring_agents.yml)
+          DATA_SOURCE_NAME="user=prometheus host=/var/run/postgresql dbname=postgres sslmode=disable"
+          ARGS=""
+      notify: Restart postgres exporter
+
+    - name: postgres_exporter running
+      ansible.builtin.service:
+        name: prometheus-postgres-exporter
+        state: started
+        enabled: true
+
+    - name: Backup metrics script
+      ansible.builtin.template:
+        src: ../templates/pgbackrest-metrics.py.j2
+        dest: /usr/local/sbin/pgbackrest-metrics
+        mode: "0755"
+
+    - name: systemd units (metrics every 5 min, daily incr, weekly full)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: pgbackrest-metrics.service
+          content: |
+            [Unit]
+            Description=Export pgBackRest metrics for node_exporter
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/sbin/pgbackrest-metrics
+            TimeoutStartSec=90
+        # 1 min (was 5): the 2026-12-03 drill showed detection latency is bounded by this interval
+        - name: pgbackrest-metrics.timer
+          content: |
+            [Unit]
+            Description=Export pgBackRest metrics every minute
+            [Timer]
+            OnBootSec=1min
+            OnUnitActiveSec=1min
+            [Install]
+            WantedBy=timers.target
+        - name: pgbackrest-backup@.service
+          content: |
+            [Unit]
+            Description=pgBackRest %i backup
+            After=postgresql.service
+            [Service]
+            Type=oneshot
+            User=postgres
+            ExecStart=/usr/bin/pgbackrest --stanza={{ pgbr_stanza }} --type=%i backup
+            ExecStartPost=+/usr/local/sbin/pgbackrest-metrics
+        - name: pgbackrest-backup-incr.timer
+          content: |
+            [Unit]
+            Description=Daily incremental backup
+            [Timer]
+            OnCalendar=Mon..Sat 02:00
+            Persistent=true
+            Unit=pgbackrest-backup@incr.service
+            [Install]
+            WantedBy=timers.target
+        - name: pgbackrest-backup-full.timer
+          content: |
+            [Unit]
+            Description=Weekly full backup
+            [Timer]
+            OnCalendar=Sun 02:00
+            Persistent=true
+            Unit=pgbackrest-backup@full.service
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      register: units
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: units.changed
+
+    - name: Enable timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop: [pgbackrest-metrics.timer, pgbackrest-backup-incr.timer, pgbackrest-backup-full.timer]
+
+    - name: Write backup metrics now
+      ansible.builtin.command: /usr/local/sbin/pgbackrest-metrics
+      changed_when: false
+
+  handlers:
+    - name: Restart postgres exporter
+      ansible.builtin.service:
+        name: prometheus-postgres-exporter
+        state: restarted
+
+
+- name: Monitoring - verify exporters from the control node
+  hosts: legacy
+  gather_facts: false
+  tasks:
+    - name: Scrape each exporter once
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ item }}/metrics"
+        return_content: false
+      delegate_to: localhost
+      loop: "{{ [9100] + ([9113] if 'web' in group_names else []) + ([9187] if 'db' in group_names else []) }}"

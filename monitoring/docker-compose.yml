@@ -1,0 +1,67 @@
+# Monitoring stack for the lab. Runs in WSL2 Docker (networkingMode=mirrored reaches 10.10.0.0/24).
+#   ./monitoring/up.sh        then open http://127.0.0.1:3000  (anonymous read-only, dashboard is the home page)
+#
+# VictoriaMetrics scrapes the exporters itself (Prometheus-compatible scrape config and PromQL),
+# so no separate Prometheus server is needed on a 14 GB laptop.
+#
+# network_mode: host + 127.0.0.1 binds: with WSL mirrored networking, Windows can reach
+# processes listening on WSL's loopback, but NOT ports published through Docker's port
+# mapping (seen 2026-12-02). Host networking avoids docker-proxy; 127.0.0.1 keeps it local.
+services:
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.106.1
+    network_mode: host
+    command:
+      - -storageDataPath=/storage
+      - -retentionPeriod=30d
+      - -promscrape.config=/etc/vm/scrape.yml
+      - -httpListenAddr=127.0.0.1:8428
+    volumes:
+      - vmdata:/storage
+      - ./scrape.yml:/etc/vm/scrape.yml:ro
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # Evaluates alerts.yml every 30 s and writes firing alerts back as the ALERTS series.
+  # No notification channel yet (blackhole): alerts are visible on the dashboard and at :8880.
+  vmalert:
+    image: victoriametrics/vmalert:v1.106.1
+    network_mode: host
+    depends_on: [victoriametrics]
+    command:
+      - -rule=/etc/vmalert/alerts.yml
+      - -datasource.url=http://127.0.0.1:8428
+      - -remoteWrite.url=http://127.0.0.1:8428
+      - -remoteRead.url=http://127.0.0.1:8428
+      - -notifier.blackhole
+      - -evaluationInterval=30s
+      - -httpListenAddr=127.0.0.1:8880
+    volumes:
+      - ./alerts.yml:/etc/vmalert/alerts.yml:ro
+    mem_limit: 128m
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    network_mode: host
+    depends_on: [victoriametrics]
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: "3000"
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/lab.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - grafana:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ${HOME}/.homelab/grafana_admin_password:/run/secrets/grafana_admin_password:ro
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  vmdata:
+  grafana:

@@ -1,0 +1,216 @@
+---
+# Point-in-time restore verification ("can we really get the data back as of time X?")
+#
+#   1. [db]  take a backup (incr by default; the first one becomes full)
+#   2. [db]  simulate live traffic
+#   3. [db]  pause traffic, record the data fingerprint, create a named restore point
+#   4. [db]  keep writing AFTER the restore point (these rows must NOT come back)
+#   5. [db]  switch WAL and wait until the target segment is archived
+#   6. [web] restore into a throwaway cluster up to the restore point, promote, fingerprint
+#   7. [ctl] compare fingerprints, record RTO and RPO inputs, write reports/restore-*.md/.json
+#
+#   ansible-playbook playbooks/restore_verify.yml
+#   ansible-playbook playbooks/restore_verify.yml -e rv_backup_type=full
+#
+# Exits non-zero when the restored data does not match.
+
+- name: Restore verify - prepare a recovery target on the source
+  hosts: db
+  become: true
+  become_user: postgres
+  vars_files: [../vars/backup.yml]
+  vars:
+    rv_backup_type: incr          # full | diff | incr
+    rv_workload_batches: 10       # x 100 rows, one batch per second
+    rv_after_target_rows: 300
+  tasks:
+    - name: Freeze run id and restore point name
+      ansible.builtin.set_fact:
+        rv_run_id: "{{ now(fmt='%Y%m%d-%H%M%S') }}"
+        rv_target: "verify-{{ now(fmt='%Y%m%d-%H%M%S') }}"
+
+    - name: Take a backup
+      ansible.builtin.shell: |
+        set -o pipefail
+        t0=$(date +%s.%N)
+        pgbackrest --stanza={{ pgbr_stanza }} --type={{ rv_backup_type }} --log-level-console=warn backup
+        t1=$(date +%s.%N)
+        awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }'
+      args:
+        executable: /bin/bash
+      register: rv_backup
+      changed_when: true
+
+    - name: Simulate live traffic before the target
+      ansible.builtin.shell: |
+        for i in $(seq {{ rv_workload_batches }}); do
+          psql -X -q -v ON_ERROR_STOP=1 -d {{ app_db }} -c "
+            INSERT INTO transactions (account_id, amount, memo)
+            SELECT 1 + (random() * 999)::int, round((random() * 20000 - 10000)::numeric, 2), 'live'
+            FROM generate_series(1, 100)"
+          sleep 1
+        done
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    # Live traffic (bank-loadgen) keeps writing, so freeze writers for a moment:
+    # EXCLUSIVE waits for in-flight writes to commit and blocks new ones (reads still work).
+    # Everything committed before the lock is in the fingerprint AND before the restore point;
+    # everything blocked commits after it. The pause is milliseconds.
+    - name: Fingerprint the data and create the restore point (writers briefly blocked)
+      ansible.builtin.command:
+        cmd: psql -X -q -At -F '|' -v ON_ERROR_STOP=1 -d {{ app_db }}
+        stdin: |
+          BEGIN;
+          SET LOCAL lock_timeout = '10s';
+          LOCK TABLE accounts, transactions IN EXCLUSIVE MODE;
+          SELECT * FROM integrity_summary;
+          SELECT pg_walfile_name(pg_create_restore_point('{{ rv_target }}'));
+          SELECT to_char(now(), 'YYYY-MM-DD HH24:MI:SS TZ');
+          COMMIT;
+      register: rv_mark
+      changed_when: true
+
+    - name: Keep the results
+      ansible.builtin.set_fact:
+        rv_expected: "{{ rv_mark.stdout_lines[0] }}"
+        rv_target_wal: "{{ rv_mark.stdout_lines[1] }}"
+        rv_target_time: "{{ rv_mark.stdout_lines[2] }}"
+
+    - name: Write after the restore point (must NOT appear in the restore)
+      ansible.builtin.command: >-
+        psql -X -q -v ON_ERROR_STOP=1 -d {{ app_db }} -c "
+        INSERT INTO transactions (account_id, amount, memo)
+        SELECT 1 + (random() * 999)::int, 1.00, 'after-target'
+        FROM generate_series(1, {{ rv_after_target_rows }})"
+      changed_when: true
+
+    - name: Switch WAL so the segment holding the restore point is archived now
+      ansible.builtin.command: psql -X -At -c "SELECT pg_switch_wal()"
+      changed_when: true
+
+    - name: Wait until that segment is in the repository
+      ansible.builtin.command: >-
+        psql -X -At -c "SELECT coalesce(last_archived_wal, '') >= '{{ rv_target_wal }}' FROM pg_stat_archiver"
+      register: rv_archived
+      until: rv_archived.stdout == 't'
+      retries: 60
+      delay: 2
+      changed_when: false
+
+    - name: Source state now (includes post-target rows) and archiver stats
+      ansible.builtin.command:
+        cmd: psql -X -At -F '|' -d {{ app_db }}
+        stdin: |
+          SELECT * FROM integrity_summary;
+          SELECT archived_count, failed_count,
+                 coalesce(extract(epoch FROM now() - last_archived_time)::int, -1),
+                 current_setting('archive_timeout')
+          FROM pg_stat_archiver;
+      register: rv_source_now
+      changed_when: false
+
+
+- name: Restore verify - restore on the repository host and compare
+  hosts: web
+  become: true
+  become_user: postgres
+  vars_files: [../vars/backup.yml]
+  vars:
+    src: "{{ hostvars[groups['db'][0]] }}"
+    rv_report_dir: "{{ playbook_dir }}/../reports"
+  tasks:
+    # failed_when: false -> a failed restore is still evaluated, reported and exported as FAIL
+    - name: Restore to the restore point in a throwaway cluster, promote, fingerprint
+      ansible.builtin.command: /usr/local/sbin/pg-restore-test {{ src.rv_target }}
+      register: rv_restore
+      changed_when: true
+      failed_when: false
+
+    - name: Evaluate
+      ansible.builtin.set_fact:
+        rv: >-
+          {%- set ok = rv_restore.rc == 0 and rv_restore.stdout_lines | length > 0 -%}
+          {%- set r = (rv_restore.stdout_lines[-1] | from_json) if ok else
+                      {'fingerprint': '', 'restore_s': 0, 'recovery_s': 0, 'verify_s': 0, 'total_s': 0} -%}
+          {%- set arch = src.rv_source_now.stdout_lines[1].split('|') -%}
+          {{ {
+               'run_id': src.rv_run_id,
+               'target': src.rv_target,
+               'target_time': src.rv_target_time,
+               'backup_type': rv_backup_type | default('incr'),
+               'backup_s': src.rv_backup.stdout_lines[-1] | float,
+               'expected': src.rv_expected,
+               'restored': r.fingerprint,
+               'source_now': src.rv_source_now.stdout_lines[0],
+               'restore_ok': ok,
+               'error': '' if ok else (rv_restore.stderr | default('') | trim),
+               'match': ok and r.fingerprint == src.rv_expected,
+               'post_target_excluded': ok and r.fingerprint != src.rv_source_now.stdout_lines[0],
+               'restore_s': r.restore_s,
+               'recovery_s': r.recovery_s,
+               'verify_s': r.verify_s,
+               'rto_s': r.total_s,
+               'archive_timeout': arch[3],
+               'archived_count': arch[0] | int,
+               'archive_failed_count': arch[1] | int,
+               'last_archive_age_s': arch[2] | int
+          } }}
+
+    - name: Export result for the dashboard (node_exporter textfile collector)
+      become_user: root
+      ansible.builtin.copy:
+        dest: "{{ node_exporter_textfile_dir }}/restore_verify.prom"
+        mode: "0644"
+        content: |
+          # HELP restore_verify_success 1 if the last point-in-time restore reproduced the data exactly
+          # TYPE restore_verify_success gauge
+          restore_verify_success {{ 1 if (rv.match and rv.post_target_excluded) else 0 }}
+          # HELP restore_verify_last_run_timestamp_seconds When the last restore verification ran
+          # TYPE restore_verify_last_run_timestamp_seconds gauge
+          restore_verify_last_run_timestamp_seconds {{ now().timestamp() | int }}
+          # HELP restore_verify_rto_seconds Restore + WAL replay + verification time
+          # TYPE restore_verify_rto_seconds gauge
+          restore_verify_rto_seconds {{ rv.rto_s }}
+          # TYPE restore_verify_restore_seconds gauge
+          restore_verify_restore_seconds {{ rv.restore_s }}
+          # TYPE restore_verify_recovery_seconds gauge
+          restore_verify_recovery_seconds {{ rv.recovery_s }}
+          # TYPE restore_verify_backup_seconds gauge
+          restore_verify_backup_seconds {{ rv.backup_s }}
+
+    - name: Write reports on the control node
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Report directory
+          ansible.builtin.file:
+            path: "{{ rv_report_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Markdown report
+          ansible.builtin.template:
+            src: ../templates/restore_report.md.j2
+            dest: "{{ rv_report_dir }}/restore-{{ rv.run_id }}.md"
+            mode: "0644"
+
+        - name: JSON report
+          ansible.builtin.copy:
+            content: "{{ rv | to_nice_json }}\n"
+            dest: "{{ rv_report_dir }}/restore-{{ rv.run_id }}.json"
+            mode: "0644"
+
+    - name: Result
+      ansible.builtin.debug:
+        msg:
+          - "match={{ rv.match }} post_target_excluded={{ rv.post_target_excluded }}"
+          - "RTO {{ rv.rto_s }}s (restore {{ rv.restore_s }}s + WAL replay {{ rv.recovery_s }}s + verify {{ rv.verify_s }}s)"
+          - "report: reports/restore-{{ rv.run_id }}.md"
+
+    - name: Fail when the restore does not reproduce the data at the restore point
+      ansible.builtin.assert:
+        that: [rv.match, rv.post_target_excluded]
+        fail_msg: "RESTORE VERIFICATION FAILED. See reports/restore-{{ rv.run_id }}.md"
+        success_msg: "Restore verified: data at {{ rv.target }} reproduced exactly"

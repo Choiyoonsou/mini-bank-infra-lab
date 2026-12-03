@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# Managed by Ansible (playbooks/loadgen.yml)
+#
+# Synthetic bank traffic so the dashboards, backups and restore tests see a live system:
+#   - transfers between random accounts (one DB transaction: debit, credit, 2 ledger rows).
+#     Money only moves, so SUM(accounts.balance) must never change.
+#   - HTTP GETs against the web tier
+# Counters go to node_exporter's textfile collector every 15 s.
+{% raw %}
+import os
+import random
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+import psycopg2
+
+DSN = os.environ["BANK_DSN"]
+WEB_URL = os.environ.get("WEB_URL", "http://127.0.0.1")
+TPS = float(os.environ.get("TRANSFERS_PER_SEC", "1"))
+RPS = float(os.environ.get("HTTP_PER_SEC", "3"))
+ACCOUNTS = int(os.environ.get("ACCOUNTS", "1000"))
+METRICS_FILE = os.environ.get("METRICS_FILE", "/var/lib/prometheus/node-exporter/bank_loadgen.prom")
+
+transfers = {"ok": 0, "insufficient_funds": 0, "error": 0}
+http = {}
+latency_sum = 0.0
+latency_count = 0
+conn = None
+
+
+def db():
+    global conn
+    if conn is None or conn.closed:
+        conn = psycopg2.connect(DSN, connect_timeout=3, application_name="bank-loadgen")
+    return conn
+
+
+def transfer():
+    global conn, latency_sum, latency_count
+    src, dst = random.sample(range(1, ACCOUNTS + 1), 2)
+    amount = round(random.uniform(1, 50000), 2)
+    t0 = time.monotonic()
+    try:
+        c = db()
+        with c.cursor() as cur:
+            cur.execute("UPDATE accounts SET balance = balance - %s WHERE id = %s AND balance >= %s",
+                        (amount, src, amount))
+            if cur.rowcount == 0:
+                c.rollback()
+                transfers["insufficient_funds"] += 1
+                return
+            cur.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", (amount, dst))
+            cur.execute("INSERT INTO transactions (account_id, amount, memo) "
+                        "VALUES (%s, %s, 'transfer'), (%s, %s, 'transfer')",
+                        (src, -amount, dst, amount))
+        c.commit()
+        transfers["ok"] += 1
+    except Exception:
+        transfers["error"] += 1
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = None
+        time.sleep(1)  # back off while the DB is down
+    finally:
+        latency_sum += time.monotonic() - t0
+        latency_count += 1
+
+
+def http_get():
+    path = random.choice(["/", "/", "/health"])
+    try:
+        with urllib.request.urlopen(WEB_URL + path, timeout=3) as r:
+            code = str(r.status)
+    except urllib.error.HTTPError as e:
+        code = str(e.code)
+    except Exception:
+        code = "error"
+    http[code] = http.get(code, 0) + 1
+
+
+def write_metrics():
+    lines = [
+        "# HELP bank_loadgen_transfers_total Synthetic transfers by result",
+        "# TYPE bank_loadgen_transfers_total counter",
+        *[f'bank_loadgen_transfers_total{{result="{k}"}} {v}' for k, v in transfers.items()],
+        "# HELP bank_loadgen_http_requests_total Synthetic HTTP requests by status code",
+        "# TYPE bank_loadgen_http_requests_total counter",
+        *[f'bank_loadgen_http_requests_total{{code="{k}"}} {v}' for k, v in http.items()],
+        "# HELP bank_loadgen_transfer_latency_seconds Transfer transaction latency",
+        "# TYPE bank_loadgen_transfer_latency_seconds summary",
+        f"bank_loadgen_transfer_latency_seconds_sum {latency_sum:.6f}",
+        f"bank_loadgen_transfer_latency_seconds_count {latency_count}",
+    ]
+    d = os.path.dirname(METRICS_FILE)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".bank_loadgen.")
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, METRICS_FILE)
+
+
+def main():
+    total = TPS + RPS
+    next_metrics = 0.0
+    while True:
+        if random.random() < TPS / total:
+            transfer()
+        else:
+            http_get()
+        now = time.monotonic()
+        if now >= next_metrics:
+            write_metrics()
+            next_metrics = now + 15
+        time.sleep(random.expovariate(total))  # Poisson arrivals at TPS + RPS per second
+
+
+if __name__ == "__main__":
+    main()
+{% endraw %}

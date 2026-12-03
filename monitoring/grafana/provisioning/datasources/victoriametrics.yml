@@ -1,0 +1,9 @@
+apiVersion: 1
+datasources:
+  - name: VictoriaMetrics
+    uid: vm
+    type: prometheus          # VictoriaMetrics speaks the Prometheus query API
+    access: proxy
+    url: http://127.0.0.1:8428      # both containers use host networking
+    isDefault: true
+    editable: false

@@ -1,0 +1,37 @@
+# Restore verification: {{ rv.run_id }}
+
+**Result: {{ 'PASS' if (rv.match and rv.post_target_excluded) else 'FAIL' }}**. Restore point `{{ rv.target }}` ({{ rv.target_time }})
+{% if not rv.restore_ok %}
+
+> Restore failed before verification: `{{ rv.error }}`
+{% endif %}
+
+## Data fingerprint
+`accounts | transactions | total_balance | tx_checksum`
+
+| | Fingerprint |
+|---|---|
+| Source at restore point (expected) | `{{ rv.expected }}` |
+| Restored cluster | `{{ rv.restored }}` |
+| Source now (after {{ 'post-target writes' }}) | `{{ rv.source_now }}` |
+
+- Restored == expected: **{{ rv.match }}**
+- Writes made after the restore point are absent: **{{ rv.post_target_excluded }}**
+
+## Timing (RTO inputs)
+
+| Step | Seconds |
+|---|---|
+| Backup ({{ rv.backup_type }}) | {{ rv.backup_s }} |
+| Restore files from repository | {{ rv.restore_s }} |
+| WAL replay to restore point + promote | {{ rv.recovery_s }} |
+| Verify (fingerprint query) | {{ rv.verify_s }} |
+| **RTO (restore + replay + verify)** | **{{ rv.rto_s }}** |
+
+## WAL archiving (RPO inputs)
+
+| | Value |
+|---|---|
+| archive_timeout (worst-case loss window when idle) | {{ rv.archive_timeout }} |
+| Segments archived / failed | {{ rv.archived_count }} / {{ rv.archive_failed_count }} |
+| Age of last archived segment at check | {{ rv.last_archive_age_s }} s |

@@ -1,0 +1,98 @@
+---
+# Synthetic traffic: bank transfers into legacy-db + HTTP requests to nginx, from legacy-web.
+#
+#   ansible-playbook playbooks/loadgen.yml
+#   ansible-playbook playbooks/loadgen.yml -e loadgen_state=stopped     # pause it
+#   ansible-playbook playbooks/loadgen.yml -e loadgen_tps=5             # more DB load
+
+- name: Bank traffic generator
+  hosts: web
+  become: true
+  vars_files: [../vars/backup.yml]
+  vars:
+    loadgen_state: started
+    loadgen_tps: 1
+    loadgen_http_rps: 3
+    db_host: "{{ hostvars[groups['db'][0]].ansible_host }}"
+    app_password: "{{ lookup('ansible.builtin.file', lookup('ansible.builtin.env', 'HOME') ~ '/.homelab/app_db_password') }}"
+  tasks:
+    - name: psycopg2
+      ansible.builtin.apt:
+        name: python3-psycopg2
+        state: present
+
+    - name: Service user (no login, member of prometheus for the textfile dir)
+      ansible.builtin.user:
+        name: bank-loadgen
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+        groups: prometheus
+        append: true
+
+    - name: Program
+      ansible.builtin.template:
+        src: ../templates/bank-loadgen.py.j2
+        dest: /usr/local/bin/bank-loadgen
+        mode: "0755"
+      notify: Restart loadgen
+
+    - name: Settings (contains the DB password)
+      ansible.builtin.copy:
+        dest: /etc/bank-loadgen.env
+        owner: root
+        group: bank-loadgen
+        mode: "0640"
+        content: |
+          BANK_DSN=host={{ db_host }} dbname={{ app_db }} user=app password={{ app_password }}
+          WEB_URL=http://127.0.0.1
+          TRANSFERS_PER_SEC={{ loadgen_tps }}
+          HTTP_PER_SEC={{ loadgen_http_rps }}
+          METRICS_FILE={{ node_exporter_textfile_dir }}/bank_loadgen.prom
+      no_log: true
+      notify: Restart loadgen
+
+    - name: systemd unit (sandboxed, memory-capped)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/bank-loadgen.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Synthetic bank traffic generator
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          User=bank-loadgen
+          Group=bank-loadgen
+          EnvironmentFile=/etc/bank-loadgen.env
+          ExecStart=/usr/local/bin/bank-loadgen
+          Restart=always
+          RestartSec=5
+          MemoryMax=64M
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          ReadWritePaths={{ node_exporter_textfile_dir }}
+          [Install]
+          WantedBy=multi-user.target
+      register: unit
+      notify: Restart loadgen
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: unit.changed
+
+    - name: Service state
+      ansible.builtin.service:
+        name: bank-loadgen
+        state: "{{ loadgen_state }}"
+        enabled: "{{ loadgen_state == 'started' }}"
+
+  handlers:
+    - name: Restart loadgen
+      ansible.builtin.service:
+        name: bank-loadgen
+        state: restarted
+      when: loadgen_state == 'started'

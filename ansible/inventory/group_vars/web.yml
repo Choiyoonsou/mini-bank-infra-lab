@@ -1,0 +1,4 @@
+hc_role_services:
+  - nginx.service
+  - prometheus-nginx-exporter.service
+  - bank-loadgen.service

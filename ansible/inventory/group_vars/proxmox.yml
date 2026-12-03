@@ -1,0 +1,9 @@
+hc_role_services:
+  - pveproxy.service
+  - pvedaemon.service
+  - pve-cluster.service
+
+# Proxmox is managed as root over SSH; key-only login is still required.
+hc_sshd_expected:
+  permitrootlogin: "without-password"
+  passwordauthentication: "no"

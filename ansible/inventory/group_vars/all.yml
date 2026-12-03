@@ -1,0 +1,30 @@
+# ---- Health check thresholds -------------------------------------------------
+# Tune these and write down why in README "운영 기록" (alert noise vs. missed incidents).
+hc_disk_warn_pct: 80
+hc_disk_crit_pct: 90
+hc_mem_avail_warn_pct: 15        # available memory below this % of total -> WARN
+hc_mem_avail_crit_pct: 5
+hc_load_per_cpu_warn: 1.5        # 1-minute load average divided by vCPU count
+hc_load_per_cpu_crit: 3.0
+hc_pending_security_updates_warn: 1
+
+# Filesystems that are not real capacity concerns (read-only mounts are skipped too:
+# they are images and always look "100% full")
+hc_ignore_fstypes: [squashfs, tmpfs, devtmpfs, overlay, iso9660, vfat, efivarfs]
+
+# Services every host must run. Groups add their own in hc_role_services.
+hc_base_services:
+  - ssh.service
+  - prometheus-node-exporter.service
+hc_role_services: []
+
+# Security baseline (sshd -T values). pve overrides root login.
+hc_sshd_expected:
+  permitrootlogin: "no"
+  passwordauthentication: "no"
+
+# TCP dependencies to probe from each host: [{name, host, port}]. Failure = CRIT.
+hc_tcp_checks: []
+
+# Exit non-zero when any host is CRIT or unreachable (useful for cron/CI)
+hc_fail_on_crit: true

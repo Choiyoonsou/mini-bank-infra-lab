@@ -1,0 +1,19 @@
+# Health check report: {{ hc_report_ts }}
+
+| Host | Address | Status | OS | Uptime (d) | Load/CPU | Mem avail | Fullest disk | Updates (security) | Reboot |
+|---|---|---|---|---|---|---|---|---|---|
+{% for r in hc_all %}
+{% set d = (r.disks | default([]) | sort(attribute='used_pct') | last) if r.disks | default([]) else none %}
+| {{ r.host }} | {{ r.address }} | **{{ r.status }}** | {{ r.os | default('-') }} | {{ r.uptime_days | default('-') }} | {{ r.load_per_cpu | default('-') }} | {{ (r.mem_avail_pct ~ '%') if r.mem_avail_pct is defined else '-' }} | {{ (d.mount ~ ' ' ~ d.used_pct ~ '%') if d else '-' }} | {{ r.updates_total | default('-') }} ({{ r.updates_security | default('-') }}) | {{ 'yes' if r.reboot_required | default(false) else 'no' }} |
+{% endfor %}
+
+## Findings
+{% for r in hc_all %}
+
+### {{ r.host }}: {{ r.status }}
+{% for f in r.findings %}
+- `{{ f.level }}` **{{ f.check }}**: {{ f.detail }}
+{% else %}
+- No findings
+{% endfor %}
+{% endfor %}

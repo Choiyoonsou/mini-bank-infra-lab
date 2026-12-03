@@ -1,0 +1,45 @@
+-- Sample "bank" schema. Managed by Ansible (playbooks/deploy_legacy.yml).
+-- Objects are owned by the app role; seed rows go in only when the tables are empty.
+SET ROLE {{ app_user }};
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id          bigserial PRIMARY KEY,
+    owner_name  text          NOT NULL,
+    balance     numeric(18,2) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    created_at  timestamptz   NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id          bigserial PRIMARY KEY,
+    account_id  bigint        NOT NULL REFERENCES accounts (id),
+    amount      numeric(18,2) NOT NULL,
+    memo        text,
+    created_at  timestamptz   NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS ix_transactions_account_created
+    ON transactions (account_id, created_at);
+
+INSERT INTO accounts (owner_name, balance)
+SELECT 'customer-' || g, round((random() * 1000000)::numeric, 2)
+FROM generate_series(1, 1000) AS g
+WHERE NOT EXISTS (SELECT 1 FROM accounts);
+
+INSERT INTO transactions (account_id, amount, memo, created_at)
+SELECT 1 + (g % 1000),
+       round((random() * 20000 - 10000)::numeric, 2),
+       'seed',
+       now() - make_interval(mins => g)
+FROM generate_series(1, 50000) AS g
+WHERE NOT EXISTS (SELECT 1 FROM transactions);
+
+-- One row that fingerprints the data. A restore is "verified" only when this row
+-- matches the source at the chosen recovery point, not just when the DB starts.
+CREATE OR REPLACE VIEW integrity_summary AS
+SELECT
+    (SELECT count(*) FROM accounts)                                   AS accounts,
+    (SELECT count(*) FROM transactions)                               AS transactions,
+    (SELECT coalesce(sum(balance), 0) FROM accounts)                  AS total_balance,
+    (SELECT md5(coalesce(string_agg(id::text || ':' || account_id::text || ':' || amount::text,
+                                    ',' ORDER BY id), ''))
+       FROM transactions)                                             AS tx_checksum;

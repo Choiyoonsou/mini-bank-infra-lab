@@ -1,0 +1,187 @@
+---
+# Deploys the "legacy" services that the rest of the lab protects and migrates.
+#   legacy-db : PostgreSQL 16 + "bank" sample DB (accounts, transactions, integrity_summary view)
+#   legacy-web: nginx with /health and /nginx_status (for Prometheus later)
+#
+#   ansible-playbook playbooks/deploy_legacy.yml
+#
+# Idempotent: a second run reports no changes. Seed data is inserted only into empty tables.
+# The app DB password is generated on first run into ~/.homelab/app_db_password (control node).
+
+- name: Deploy legacy database
+  hosts: db
+  become: true
+  vars:
+    pg_version: 16
+    pg_conf_dir: "/etc/postgresql/{{ pg_version }}/main"
+    app_db: bank
+    app_user: app
+    app_password: "{{ lookup('ansible.builtin.password', lookup('ansible.builtin.env', 'HOME') ~ '/.homelab/app_db_password', chars=['ascii_letters', 'digits'], length=24) }}"
+    allowed_cidr: 10.10.0.0/24
+
+  tasks:
+    - name: Install PostgreSQL
+      ansible.builtin.apt:
+        name: [postgresql, postgresql-contrib]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Listen on all interfaces (access is still limited by pg_hba.conf)
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf_dir }}/postgresql.conf"
+        regexp: "^#?listen_addresses\\s*="
+        line: "listen_addresses = '*'"
+      notify: Restart postgresql
+
+    - name: Allow the app user from the lab network only
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf_dir }}/pg_hba.conf"
+        line: "host    {{ app_db }}    {{ app_user }}    {{ allowed_cidr }}    scram-sha-256"
+      notify: Reload postgresql
+
+    - name: Ensure PostgreSQL is running
+      ansible.builtin.service:
+        name: "postgresql@{{ pg_version }}-main"
+        state: started
+        enabled: true
+
+    - name: Apply pending config changes before creating objects
+      ansible.builtin.meta: flush_handlers
+
+    - name: Create app role and database
+      become_user: postgres
+      ansible.builtin.command:
+        cmd: psql -X -v ON_ERROR_STOP=1 -d postgres
+        stdin: |
+          SELECT 'CREATE ROLE {{ app_user }} LOGIN'
+            WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ app_user }}')\gexec
+          ALTER ROLE {{ app_user }} WITH LOGIN PASSWORD '{{ app_password }}';
+          SELECT 'CREATE DATABASE {{ app_db }} OWNER {{ app_user }}'
+            WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{{ app_db }}')\gexec
+      register: db_create
+      changed_when: "'CREATE ROLE' in db_create.stdout or 'CREATE DATABASE' in db_create.stdout"
+      no_log: true
+
+    - name: Create schema and seed sample data (only into empty tables)
+      become_user: postgres
+      ansible.builtin.command:
+        cmd: psql -X -v ON_ERROR_STOP=1 -d {{ app_db }}
+        stdin: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/../templates/bank_schema.sql.j2') }}"
+      register: db_schema
+      changed_when: "'INSERT 0 0' not in db_schema.stdout"
+
+    - name: Read integrity summary (used later to verify restores)
+      become_user: postgres
+      ansible.builtin.command:
+        cmd: psql -X -At -F ' | ' -d {{ app_db }} -c "SELECT * FROM integrity_summary"
+      register: db_summary
+      changed_when: false
+
+    - name: Show integrity summary
+      ansible.builtin.debug:
+        msg: "accounts | transactions | total_balance | tx_checksum = {{ db_summary.stdout }}"
+
+  handlers:
+    - name: Restart postgresql
+      ansible.builtin.service:
+        name: "postgresql@{{ pg_version }}-main"
+        state: restarted
+
+    - name: Reload postgresql
+      ansible.builtin.service:
+        name: "postgresql@{{ pg_version }}-main"
+        state: reloaded
+
+
+- name: Deploy legacy web server
+  hosts: web
+  become: true
+  vars:
+    allowed_cidr: 10.10.0.0/24
+
+  tasks:
+    - name: Install nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Site config
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/legacy
+        mode: "0644"
+        content: |
+          # Managed by Ansible (playbooks/deploy_legacy.yml)
+          server {
+              listen 80 default_server;
+              root /var/www/legacy;
+              index index.html;
+
+              location = /health {
+                  access_log off;
+                  default_type text/plain;
+                  return 200 "ok\n";
+              }
+
+              location = /nginx_status {
+                  stub_status;
+                  allow 127.0.0.1;
+                  allow {{ allowed_cidr }};
+                  deny all;
+              }
+          }
+      notify: Reload nginx
+
+    - name: Enable site, disable the stock default site
+      ansible.builtin.file:
+        src: "{{ item.src | default(omit) }}"
+        path: "{{ item.path }}"
+        state: "{{ item.state }}"
+      loop:
+        - { src: /etc/nginx/sites-available/legacy, path: /etc/nginx/sites-enabled/legacy, state: link }
+        - { path: /etc/nginx/sites-enabled/default, state: absent }
+      notify: Reload nginx
+
+    - name: Web root
+      ansible.builtin.file:
+        path: /var/www/legacy
+        state: directory
+        mode: "0755"
+
+    - name: Landing page
+      ansible.builtin.copy:
+        dest: /var/www/legacy/index.html
+        mode: "0644"
+        content: |
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>{{ inventory_hostname }}</title>
+          <h1>{{ inventory_hostname }}</h1>
+          <p>Legacy web tier on Hyper-V. Managed by Ansible.</p>
+
+    - name: Ensure nginx is running
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    # Validate before reload so a bad config never takes the site down
+    - name: Reload nginx
+      ansible.builtin.shell: nginx -t && systemctl reload nginx
+      changed_when: true
+
+
+- name: Verify from the control node
+  hosts: web
+  gather_facts: false
+  tasks:
+    - name: GET /health
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}/health"
+        return_content: true
+      delegate_to: localhost
+      register: web_health
+      failed_when: web_health.status != 200 or (web_health.content | trim) != 'ok'
